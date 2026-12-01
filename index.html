@@ -7,13 +7,27 @@
   
   <!-- Tailwind CSS & Lucide Icons -->
   <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- 버전 고정: @latest는 새 버전이 나오면 갑자기 아이콘이 깨질 수 있음 -->
+  <script src="https://unpkg.com/lucide@1.69.0/dist/umd/lucide.min.js"></script>
   
-  <!-- Chart.js (감정 인포그래픽 엔진) -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <!-- Chart.js (감정 인포그래픽 엔진) — 버전 고정 -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.1/dist/chart.umd.min.js"></script>
   
   <!-- 전용 스타일시트 -->
   <link rel="stylesheet" href="style.css">
+
+  <!-- 첫 화면 비밀번호 잠금 (app.js보다 먼저 불러야 함) -->
+  <script>
+    window.LOCK_CONFIG = {
+      appName: '마인드로그',
+      emoji: '📔',
+      accent: '#4f46e5',
+      storageKey: 'mindlog_lock_v1',
+      // 마인드로그 서버(GAS) 주소 — app.js의 GAS_API_URL과 같아야 함
+      gasUrl: 'https://script.google.com/macros/s/AKfycbyA2NubJNwyaB3LfULBrdsARNpeNcJ9cjZOiFBR4IyNQdjU7jXhd4vmM8-DMjMcwXE_/exec'
+    };
+  </script>
+  <script src="lock.js"></script>
 </head>
 <body class="bg-slate-100 text-slate-800 flex justify-center min-h-screen antialiased select-none">
 
@@ -62,7 +76,7 @@
         <button onclick="openInquiryModal()" class="w-8 h-8 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-center text-slate-500 hover:text-indigo-600 transition shadow-2xs" title="고객센터">
           <i data-lucide="help-circle" class="w-4 h-4"></i>
         </button>
-        <!-- 관리자 마스터 (비번: 0724) -->
+        <!-- 관리자 마스터 센터 -->
         <button onclick="promptAdminMode()" class="w-8 h-8 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-center text-slate-500 hover:text-rose-600 transition shadow-2xs" title="관리자 센터">
           <i data-lucide="lock" class="w-4 h-4"></i>
         </button>
@@ -1007,7 +1021,7 @@
 
           <div class="grid grid-cols-2 gap-3 pt-1">
             <div>
-              <label class="block font-bold text-slate-600 mb-1">간편 로그인 PIN (4자리)</label>
+              <label class="block font-bold text-slate-600 mb-1">메모용 PIN (선택, 4자리)</label>
               <input type="password" id="personaPin" maxlength="4" placeholder="••••" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 outline-none ring-theme font-bold text-center">
             </div>
             <div>
@@ -1086,7 +1100,7 @@
       </div>
     </div>
 
-    <!-- (11) 관리자 마스터 센터 (암호 0724) -->
+    <!-- (11) 관리자 마스터 센터 -->
     <div id="adminModal" class="hidden fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
       <div class="bg-white w-full max-w-lg rounded-3xl shadow-2xl flex flex-col max-h-[85vh] overflow-hidden">
         <div class="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between bg-slate-50">
@@ -1134,6 +1148,14 @@
               <button onclick="document.getElementById('importBackupInput').click()" class="flex-1 bg-theme-light text-theme border border-theme-light font-bold text-xs py-2.5 rounded-xl">📂 백업 파일 복원</button>
               <input type="file" id="importBackupInput" accept=".json" class="hidden" onchange="restoreDataFromJSON(event)">
             </div>
+            <!-- 클라우드 백업: 내 구글 드라이브에 저장 (기기를 바꾸거나 사파리 기록이 지워져도 복원 가능) -->
+            <div class="flex space-x-2">
+              <button id="btnCloudBackupSave" onclick="cloudBackupSave()" class="flex-1 min-h-[44px] bg-sky-600 text-white font-bold text-xs py-2.5 rounded-xl disabled:opacity-60">☁️ 클라우드에 백업</button>
+              <button id="btnCloudBackupLoad" onclick="cloudBackupLoad()" class="flex-1 min-h-[44px] bg-sky-50 text-sky-700 border border-sky-200 font-bold text-xs py-2.5 rounded-xl disabled:opacity-60">☁️ 클라우드에서 복원</button>
+            </div>
+            <p id="cloudBackupInfo" class="text-[11px] text-slate-500 font-medium"></p>
+            <!-- 첫 화면 비밀번호 바꾸기·이 기기 잠그기 -->
+            <button onclick="window.Lock && Lock.openSettings()" class="w-full min-h-[44px] bg-white text-slate-700 border border-slate-300 font-bold text-xs py-2.5 rounded-xl">🔒 비밀번호 바꾸기 · 이 기기 잠그기</button>
           </div>
         </div>
       </div>
