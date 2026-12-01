@@ -1,13 +1,32 @@
 /**
- * 마인드로그 (MindLog) Pro v2.1 Pro - Core Application Engine
+ * 마인드로그 (MindLog) Pro v2.2 - Core Application Engine
  * - 백엔드 연동: Google Apps Script Web App
  * - 기능: 스타일러스(애플펜슬/S펜) 드로잉, 스티커 터치 통과 및 돋보기, AI 맞춤 페르소나 동적 주입, 계정 찾기
+ *
+ * [v2.2 보안·안정성 업그레이드 — 2026-11-28, Claude]
+ * - 첫 화면 비밀번호 잠금(lock.js)이 서버 요청마다 입장권을 자동으로 붙임
+ * - 기록 저장소를 localStorage(5MB) → IndexedDB(수백 MB)로 이전: 사진·영상이 많아도 저장 실패 없음
+ * - 사진은 첨부할 때 1600px로 줄여 저장(용량 1/10), 음성 메모는 새로고침 후에도 재생되게 저장
+ * - 날짜 버그 수정: 오전 9시 전에 쓰면 어제 날짜로 저장되던 문제(UTC 기준 → 한국 시간 기준)
+ * - AI 실패 시 가짜 일기를 AI 결과처럼 보여 주던 문제 수정(실패 이유를 알려 줌)
+ * - 코드에 적혀 있던 고정 관리자 PIN 삭제, 클라우드 백업(구글 드라이브) 추가
  */
 
 // ========================================================
 // 1. 글로벌 상태 및 환경 설정 (State Management)
 // ========================================================
-const APP_VERSION = "v2.1 Pro";
+const APP_VERSION = "v2.2";
+
+// 오늘 날짜를 "한국 시간" 기준 YYYY-MM-DD로 (toISOString은 UTC라 오전 9시 전엔 어제가 됨)
+function localDateStr(d) {
+  const t = d || new Date();
+  return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+}
+
+// 화면에 사용자 글을 넣을 때 태그로 해석되지 않게 바꿈 (XSS 방지)
+function escapeHtml(str) {
+  return String(str == null ? '' : str).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 const GAS_API_URL = "https://script.google.com/macros/s/AKfycbyA2NubJNwyaB3LfULBrdsARNpeNcJ9cjZOiFBR4IyNQdjU7jXhd4vmM8-DMjMcwXE_/exec";
 
 let appState = {
@@ -21,19 +40,19 @@ let appState = {
     mbti: "ENFP",
     personality: ["열정적인", "사색적인", "긍정적인"],
     tone: "수필형", // 수필형 | 공감형 | 성장형 | 일상형
-    pin: "0724",
+    pin: "",
     defaultTheme: "indigo"
   },
 
   // 캘린더 상태
-  calendarYear: 2026,
-  calendarMonth: 8, // 0-indexed (8 = 9월)
+  calendarYear: new Date().getFullYear(),
+  calendarMonth: new Date().getMonth(), // 0부터 시작 (0 = 1월)
   calendarMode: 'month', // 'month' | 'week'
-  selectedDate: new Date().toISOString().split('T')[0],
+  selectedDate: localDateStr(),
 
   // 작성 중인 버퍼 (Draft)
   draftEntry: {
-    date: new Date().toISOString().split('T')[0],
+    date: localDateStr(),
     mediaList: [],
     keywords: [],
     diary: '',
@@ -94,7 +113,10 @@ let appState = {
 
   // 보안 관리자
   adminFailedCount: 0,
-  adminLockUntil: null
+  adminLockUntil: null,
+
+  // 클라우드 백업 (마지막으로 드라이브에 저장한 시각)
+  lastCloudBackupAt: null
 };
 
 // 8종 테마 컬러 팔레트
@@ -179,8 +201,12 @@ let lastPenTapTime = 0;
 // ========================================================
 // 2. 앱 초기화 (Bootstrap & Lifecycle)
 // ========================================================
-window.addEventListener('DOMContentLoaded', () => {
-  loadLocalStorage();
+window.addEventListener('DOMContentLoaded', async () => {
+  await loadLocalStorage();
+  // 앱을 열 때는 항상 이번 달·오늘 날짜로 시작
+  appState.calendarYear = new Date().getFullYear();
+  appState.calendarMonth = new Date().getMonth();
+  appState.selectedDate = localDateStr();
   applyAppTheme(appState.persona.defaultTheme || appState.currentTheme, false);
   lucide.createIcons();
 
@@ -220,6 +246,9 @@ window.addEventListener('DOMContentLoaded', () => {
 
   // 화면 크기 변경 시 드로잉 캔버스 리사이즈 동기화
   window.addEventListener('resize', resizeDrawingCanvas);
+
+  // 하루 한 번 자동 클라우드 백업 (작은 기록일 때만, 화면을 방해하지 않게 조용히)
+  setTimeout(() => autoCloudBackupIfNeeded(), 4000);
 });
 
 function initHeaderDate() {
@@ -229,8 +258,66 @@ function initHeaderDate() {
   if (el) el.textContent = str;
 }
 
-function loadLocalStorage() {
-  const saved = localStorage.getItem('MINDLOG_PRO_V2_FULL_STATE');
+// ========================================================
+// 저장소: IndexedDB (사진·영상이 많아도 저장되는 기기 안 큰 서랍)
+// - 예전 localStorage는 5MB가 한계라 사진 몇 장이면 저장이 조용히 실패했음
+// ========================================================
+const STATE_KEY = 'MINDLOG_PRO_V2_FULL_STATE';
+const IDB_NAME = 'mindlog_db';
+const IDB_STORE = 'kv';
+let idbPromise = null;
+let idbBroken = false;
+let persistTimer = null;
+
+function openIdb() {
+  if (idbPromise) return idbPromise;
+  idbPromise = new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error('IndexedDB 미지원'));
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('다른 탭에서 마인드로그를 닫아 주세요.'));
+  });
+  return idbPromise;
+}
+
+async function idbGet(key) {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbSet(key, value) {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('저장 취소됨'));
+  });
+}
+
+async function loadLocalStorage() {
+  let saved = null;
+  let fromOldStorage = false;
+  try {
+    saved = await idbGet(STATE_KEY);
+  } catch (e) {
+    idbBroken = true;
+    console.warn('IndexedDB를 쓸 수 없어 localStorage를 씁니다.', e);
+  }
+  // 예전 버전(localStorage)에 있던 기록 가져오기 (한 번만)
+  if (!saved) {
+    try {
+      saved = localStorage.getItem(STATE_KEY);
+      fromOldStorage = !!saved;
+    } catch (e) { saved = null; }
+  }
   if (saved) {
     try {
       const parsed = JSON.parse(saved);
@@ -239,6 +326,15 @@ function loadLocalStorage() {
       console.warn("로컬 캐시 불러오기 오류", e);
     }
   }
+  // 옮겨 담기에 성공하면 예전 저장소는 비워서 공간 확보
+  if (fromOldStorage && !idbBroken) {
+    try {
+      await idbSet(STATE_KEY, saved);
+      localStorage.removeItem(STATE_KEY);
+    } catch (e) { console.warn('기록 옮기기 실패(예전 저장소 유지)', e); }
+  }
+  // 브라우저가 공간이 부족할 때 기록을 임의로 지우지 않도록 요청 (지원하는 브라우저만)
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
 
   // 초기 데모 데이터 보정
   if (!appState.entries || appState.entries.length === 0) {
@@ -260,9 +356,34 @@ function loadLocalStorage() {
   }
 }
 
+// 저장 요청을 0.3초 모았다가 한 번에 저장 (연속 클릭 시 화면이 버벅이지 않게)
 function persistState() {
-  localStorage.setItem('MINDLOG_PRO_V2_FULL_STATE', JSON.stringify(appState));
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(flushState, 300);
 }
+
+async function flushState() {
+  persistTimer = null;
+  let json;
+  try { json = JSON.stringify(appState); } catch (e) { console.error(e); return; }
+  if (!idbBroken) {
+    try { await idbSet(STATE_KEY, json); return; }
+    catch (e) { idbBroken = true; console.warn('IndexedDB 저장 실패 → localStorage 시도', e); }
+  }
+  try {
+    localStorage.setItem(STATE_KEY, json);
+  } catch (e) {
+    showToast('⚠️ 기기 저장 공간이 부족해 저장하지 못했습니다. [관리자 센터 → DB 백업]에서 백업해 두세요.');
+  }
+}
+
+// 앱을 닫거나 다른 앱으로 넘어갈 때 기다리던 저장을 바로 실행
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && persistTimer) {
+    clearTimeout(persistTimer);
+    flushState();
+  }
+});
 
 // ========================================================
 // 3. 테마 및 가변 하단 독 (Collapsible Dock)
@@ -440,7 +561,7 @@ function prepareNewDiaryEntry(dateStr, isEdit = false) {
 
 function resetDraftBuffer(dateStr) {
   appState.draftEntry = {
-    date: dateStr || new Date().toISOString().split('T')[0],
+    date: dateStr || localDateStr(),
     mediaList: [],
     keywords: [],
     diary: '',
@@ -525,7 +646,7 @@ function renderCalendar() {
   const { calendarYear, calendarMonth, calendarMode } = appState;
   document.getElementById('calendarTitle').textContent = `${calendarYear}년 ${calendarMonth + 1}월`;
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = localDateStr();
   const firstDay = new Date(calendarYear, calendarMonth, 1).getDay();
   const lastDate = new Date(calendarYear, calendarMonth + 1, 0).getDate();
 
@@ -615,7 +736,7 @@ function updateStreakBadge() {
 function checkPastMemories() {
   const lastYearDate = new Date();
   lastYearDate.setFullYear(lastYearDate.getFullYear() - 1);
-  const targetStr = lastYearDate.toISOString().split('T')[0];
+  const targetStr = localDateStr(lastYearDate);
 
   const found = appState.entries.find(e => e.date === targetStr);
   if (found) {
@@ -1026,14 +1147,42 @@ function handleMediaSelect(event, type) {
   const targetFiles = files.slice(0, remaining);
 
   targetFiles.forEach(file => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      appState.draftEntry.mediaList.push({ type: 'image', src: e.target.result });
+    compressImageFile(file).then(src => {
+      if (appState.draftEntry.mediaList.length >= 3) return;
+      appState.draftEntry.mediaList.push({ type: 'image', src });
       renderWideMediaView();
-    };
-    reader.readAsDataURL(file);
+    }).catch(() => showToast('사진을 불러오지 못했습니다. 다른 사진으로 시도해 주세요.'));
   });
   event.target.value = '';
+}
+
+// 사진을 긴 변 1600px, JPEG 85%로 줄임 (휴대폰 원본 4~5MB → 약 300~500KB)
+function compressImageFile(file, maxSide = 1600, quality = 0.85) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      try {
+        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+        const w = Math.round(img.naturalWidth * scale);
+        const h = Math.round(img.naturalHeight * scale);
+        const canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      } catch (e) { reject(e); }
+    };
+    img.onerror = () => {
+      // 줄이기에 실패하면 원본 그대로 사용
+      URL.revokeObjectURL(url);
+      const reader = new FileReader();
+      reader.onload = (e) => resolve(e.target.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    };
+    img.src = url;
+  });
 }
 
 function handleVideoSelect(event) {
@@ -1066,6 +1215,10 @@ function closeVideoTrimmer() {
 }
 
 function attachVideoData(file, dur) {
+  // 영상은 줄일 수 없어서 크기를 제한 (기기 저장 공간·백업 속도 보호)
+  if (file.size > 30 * 1024 * 1024) {
+    return showToast("영상이 너무 큽니다(30MB 초과). 더 짧은 영상을 골라 주세요.");
+  }
   const reader = new FileReader();
   reader.onload = (e) => {
     appState.draftEntry.mediaList.push({ type: 'video', src: e.target.result, duration: Math.round(dur) });
@@ -1192,11 +1345,15 @@ async function startVoiceRecordingSession() {
 
     mediaRecorder.ondataavailable = (e) => audioChunks.push(e.data);
     mediaRecorder.onstop = () => {
-      const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
-      const audioUrl = URL.createObjectURL(audioBlob);
-      appState.draftEntry.voiceAudio = audioUrl;
+      // 아이폰·아이패드는 webm이 아니라 mp4로 녹음되므로 실제 형식을 그대로 씀
+      const audioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/mp4' });
+      appState.draftEntry.voiceAudio = URL.createObjectURL(audioBlob); // 바로 듣기용
       appState.draftEntry.voiceDuration = voiceCurrentSeconds;
       stream.getTracks().forEach(track => track.stop());
+      // 새로고침 후에도 들을 수 있게 글자 형태(dataURL)로 바꿔 저장
+      const reader = new FileReader();
+      reader.onloadend = () => { if (reader.result) appState.draftEntry.voiceAudio = reader.result; };
+      reader.readAsDataURL(audioBlob);
     };
 
     mediaRecorder.start();
@@ -1338,15 +1495,16 @@ ${interviewAnswer ? `- 오늘의 질문 답변: "${interviewAnswer}"` : ''}
 1. 키워드 단어를 기계적으로 본문에 나열하거나 열거하지 마십시오.
 2. 직업적 시선과 MBTI 감성, 지정된 문체가 자연스럽게 배어나오도록 1인칭 독백체로 완성하십시오.`;
 
-  // 구글 앱스 스크립트 API 호출
+  // 구글 앱스 스크립트 API 호출 (입장권은 lock.js가 자동으로 붙임)
+  let aiError = '';
   if (GAS_API_URL && !GAS_API_URL.includes("여기에")) {
     try {
+      const { pin, ...personaWithoutPin } = appState.persona; // PIN은 서버로 보내지 않음
       const payload = {
         action: "GENERATE_AND_SAVE",
-        userEmail: appState.currentUser ? appState.currentUser.email : "guest",
-        persona: appState.persona,
+        persona: personaWithoutPin,
         prompt: dynamicSystemInstruction,
-        photos: mediaList.map(m => m.src),
+        photos: mediaList.filter(m => m.type === 'image').map(m => m.src), // 영상은 보내지 않음(속도)
         keywords: keywords,
         voiceText: voiceTranscript,
         interviewAnswer: interviewAnswer,
@@ -1355,7 +1513,7 @@ ${interviewAnswer ? `- 오늘의 질문 답변: "${interviewAnswer}"` : ''}
 
       const res = await fetch(GAS_API_URL, {
         method: "POST",
-        headers: { "Content-Type": "text/plain" },
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -1363,8 +1521,15 @@ ${interviewAnswer ? `- 오늘의 질문 답변: "${interviewAnswer}"` : ''}
         showGeneratedDiary(data.diary);
         return;
       }
+      if (data.code === 'AUTH') {
+        // 잠금 화면이 뜨므로 버튼만 되돌림
+        resetAIGenerateButton();
+        return;
+      }
+      aiError = data.error || data.message || 'AI 응답이 비어 있습니다';
     } catch (e) {
-      console.warn("GAS 통신 예외, 로컬 자연어 엔진으로 대체합니다.", e);
+      aiError = (e && e.name === 'AbortError') ? '서버 응답이 너무 늦습니다' : '인터넷 연결을 확인해 주세요';
+      console.warn("GAS 통신 예외, 기본 문장으로 대체합니다.", e);
     }
   }
 
@@ -1387,20 +1552,30 @@ ${interviewAnswer ? `- 오늘의 질문 답변: "${interviewAnswer}"` : ''}
       personaReflect += ` 문득 마음에 남았던 "${interviewAnswer}"라는 생각처럼, 진심이 깃든 순간들은 오래도록 지워지지 않을 것이다.`;
     }
 
-    showGeneratedDiary(personaReflect);
-  }, 1300);
+    showGeneratedDiary(personaReflect, aiError || 'AI 서버 미연결');
+  }, 300);
 }
 
-function showGeneratedDiary(text) {
+// isFallbackReason: AI가 아니라 기본 문장으로 채웠을 때 그 이유
+function showGeneratedDiary(text, isFallbackReason) {
   appState.draftEntry.diary = text;
   document.getElementById('aiDiaryContent').textContent = text;
   document.getElementById('diaryResultCard').classList.remove('hidden');
 
+  resetAIGenerateButton();
+  if (isFallbackReason) {
+    showToast(`AI 연결 실패(${isFallbackReason}). 기본 문장으로 채웠어요. 버튼을 눌러 다시 시도할 수 있어요.`);
+  } else {
+    showToast("AI가 마이 페르소나를 반영한 감성 일기를 완성했습니다!");
+  }
+}
+
+function resetAIGenerateButton() {
   const btn = document.getElementById('btnGenerateAI');
+  if (!btn) return;
   btn.disabled = false;
   btn.innerHTML = `<i data-lucide="sparkles" class="w-4 h-4 text-amber-300"></i><span>Gemini AI 감성 일기 다시 작성하기</span>`;
   lucide.createIcons();
-  showToast("AI가 마이 페르소나를 반영한 감성 일기를 완성했습니다!");
 }
 
 function selectFeedback(reaction, btnElem) {
@@ -1648,7 +1823,7 @@ function handleSavePersona(e) {
 
   appState.persona.job = job || "일상 탐구자";
   appState.persona.mbti = mbti;
-  appState.persona.pin = pin || "0724";
+  appState.persona.pin = pin; // 예전 고정 기본값 삭제
   appState.persona.defaultTheme = theme;
   appState.persona.tone = toneRadio ? toneRadio.value : "수필형";
 
@@ -1691,7 +1866,7 @@ function openMagazineModal() {
         <span class="text-slate-900">${item.dateDisplay}</span>
         <span class="text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded">${item.feedback}</span>
       </div>
-      <p class="text-[11px] text-slate-700 leading-relaxed font-medium line-clamp-3">${item.diary}</p>
+      <p class="text-[11px] text-slate-700 leading-relaxed font-medium line-clamp-3">${escapeHtml(item.diary)}</p>
     `;
     grid.appendChild(card);
   });
@@ -1778,7 +1953,7 @@ function renderFilteredMemos() {
           <span class="text-[9px] font-black uppercase tracking-wider opacity-75">${m.type === 'date' ? `📅 ${m.date}` : '⚡ 즉시메모'}</span>
           <button onclick="togglePinMemo(${m.id})" class="text-xs hover:scale-125 transition">${m.isPinned ? '📌' : '📍'}</button>
         </div>
-        <p class="text-xs font-semibold whitespace-pre-line leading-relaxed">${m.text}</p>
+        <p class="text-xs font-semibold whitespace-pre-line leading-relaxed">${escapeHtml(m.text)}</p>
       </div>
       <div class="flex justify-between items-center pt-2 mt-2 border-t border-black/10">
         <span class="text-[9px] opacity-60">${m.createdAt}</span>
@@ -1845,7 +2020,7 @@ function renderCategorizedTodoList() {
         <input type="checkbox" ${t.done ? 'checked' : ''} onchange="toggleTodoItem('${t.originalScope}', ${t.id})" class="w-4 h-4 rounded text-emerald-600 accent-emerald-600">
         <div class="truncate">
           ${t.scopeLabel ? `<span class="text-[9px] bg-slate-200 text-slate-600 font-black px-1.5 py-0.5 rounded-md mr-1.5">${t.scopeLabel}</span>` : ''}
-          <span class="text-xs font-bold ${t.done ? 'line-through text-slate-400' : 'text-slate-800'}">${t.text}</span>
+          <span class="text-xs font-bold ${t.done ? 'line-through text-slate-400' : 'text-slate-800'}">${escapeHtml(t.text)}</span>
         </div>
       </label>
       <button onclick="deleteTodoItem('${t.originalScope}', ${t.id})" class="text-slate-400 hover:text-rose-600 p-1"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
@@ -2002,7 +2177,7 @@ function renderTimeline() {
             <span class="text-xs font-black text-slate-900">${item.dateDisplay}</span>
             <span class="text-[10px] font-bold text-theme bg-theme-light px-2 py-0.5 rounded-full">${item.feedback}</span>
           </div>
-          <p class="text-xs text-slate-600 truncate font-medium">${item.diary}</p>
+          <p class="text-xs text-slate-600 truncate font-medium">${escapeHtml(item.diary)}</p>
         </div>
       `;
       container.appendChild(row);
@@ -2030,11 +2205,11 @@ function renderTimeline() {
       </div>
       ${mediaHtml}
       <div class="flex flex-wrap gap-1">${tagsHtml}</div>
-      <p class="text-xs sm:text-sm text-slate-700 font-medium leading-relaxed bg-slate-50 p-3.5 rounded-2xl whitespace-pre-line">${item.diary}</p>
+      <p class="text-xs sm:text-sm text-slate-700 font-medium leading-relaxed bg-slate-50 p-3.5 rounded-2xl whitespace-pre-line">${escapeHtml(item.diary)}</p>
       ${item.userComment ? `
         <div class="text-[11px] text-slate-500 font-semibold px-2 flex items-center space-x-1">
           <i data-lucide="message-circle" class="w-3.5 h-3.5 text-indigo-400"></i>
-          <span>${item.userComment}</span>
+          <span>${escapeHtml(item.userComment)}</span>
         </div>
       ` : ''}
     `;
@@ -2157,10 +2332,10 @@ function renderPublicReviews() {
     card.className = "p-3 rounded-2xl bg-slate-50 border border-slate-200/90 text-xs space-y-1";
     card.innerHTML = `
       <div class="flex items-center justify-between">
-        <span class="font-bold text-slate-800">${r.author} <span class="text-amber-500 font-black">${'★'.repeat(r.rating)}</span></span>
+        <span class="font-bold text-slate-800">${escapeHtml(r.author)} <span class="text-amber-500 font-black">${'★'.repeat(r.rating)}</span></span>
         <span class="text-[10px] text-slate-400">${r.date}</span>
       </div>
-      <p class="text-slate-600 font-medium leading-relaxed">${r.comment}</p>
+      <p class="text-slate-600 font-medium leading-relaxed">${escapeHtml(r.comment)}</p>
     `;
     container.appendChild(card);
   });
@@ -2192,7 +2367,7 @@ function renderInquiryList() {
     card.className = "p-3 rounded-2xl bg-slate-50 border border-slate-200/90 text-xs space-y-1.5 cursor-pointer hover:border-indigo-300 transition";
     card.onclick = () => {
       const inputPw = prompt("4자리 비밀번호를 입력하세요:");
-      if (inputPw === inq.pw || inputPw === "0724") {
+      if (inputPw && inputPw === inq.pw) {
         alert(`[문의 내용]:\n${inq.content}\n\n[답변]:\n${inq.reply}`);
       } else if (inputPw !== null) {
         showToast("비밀번호가 올바르지 않습니다.");
@@ -2200,7 +2375,7 @@ function renderInquiryList() {
     };
     card.innerHTML = `
       <div class="flex items-center justify-between">
-        <span class="font-black text-slate-800 flex items-center space-x-1"><i data-lucide="lock" class="w-3 h-3 text-slate-400"></i><span>${inq.author} 님의 문의</span></span>
+        <span class="font-black text-slate-800 flex items-center space-x-1"><i data-lucide="lock" class="w-3 h-3 text-slate-400"></i><span>${escapeHtml(inq.author)} 님의 문의</span></span>
         <span class="text-[10px] text-slate-400">${inq.date}</span>
       </div>
       <p class="text-slate-500 font-medium truncate">비공개 처리된 문의글입니다. (비밀번호 확인)</p>
@@ -2210,31 +2385,14 @@ function renderInquiryList() {
   lucide.createIcons();
 }
 
-// 관리자 센터 (비번 0724)
+// 관리자 센터: 앱 전체가 첫 화면 비밀번호로 잠겨 있으므로 따로 PIN을 묻지 않음
+// (예전 코드에 적혀 있던 고정 PIN은 GitHub에 공개되어 있어 삭제)
 function promptAdminMode() {
-  const now = Date.now();
-  if (appState.adminLockUntil && now < appState.adminLockUntil) {
-    const remMin = Math.ceil((appState.adminLockUntil - now) / 60000);
-    return alert(`잠겨 있습니다. ${remMin}분 후에 다시 시도해 주세요.`);
-  }
-
-  const pw = prompt("관리자 보안 비밀번호 4자리를 입력하세요:");
-  if (pw === "0724") {
-    appState.adminFailedCount = 0;
-    appState.adminLockUntil = null;
-    document.getElementById('adminModal').classList.remove('hidden');
-    renderAdminNotices();
-    renderAdminReviews();
-    lucide.createIcons();
-  } else if (pw !== null) {
-    appState.adminFailedCount++;
-    if (appState.adminFailedCount >= 5) {
-      appState.adminLockUntil = now + (5 * 60 * 1000);
-      alert("5회 오류! 5분간 관리자 진입이 차단됩니다.");
-    } else {
-      alert(`비밀번호가 올바르지 않습니다. (실패 ${appState.adminFailedCount}/5회)`);
-    }
-  }
+  document.getElementById('adminModal').classList.remove('hidden');
+  renderAdminNotices();
+  renderAdminReviews();
+  refreshCloudBackupInfo();
+  lucide.createIcons();
 }
 function closeAdminModal() { document.getElementById('adminModal').classList.add('hidden'); }
 function switchAdminTab(subTab) {
@@ -2256,7 +2414,7 @@ function renderAdminNotices() {
   appState.notices.forEach((n, idx) => {
     const item = document.createElement('div');
     item.className = "flex justify-between items-center p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs";
-    item.innerHTML = `<span class="font-bold text-slate-800">${n.text}</span><button onclick="appState.notices.splice(${idx}, 1); persistState(); renderAdminNotices(); updateNoticeBanner();" class="text-rose-600 font-bold text-[11px]">삭제</button>`;
+    item.innerHTML = `<span class="font-bold text-slate-800">${escapeHtml(n.text)}</span><button onclick="appState.notices.splice(${idx}, 1); persistState(); renderAdminNotices(); updateNoticeBanner();" class="text-rose-600 font-bold text-[11px]">삭제</button>`;
     list.appendChild(item);
   });
 }
@@ -2287,7 +2445,7 @@ function renderAdminReviews() {
   appState.reviews.forEach((r, idx) => {
     const item = document.createElement('div');
     item.className = "p-3 rounded-2xl bg-slate-50 border border-slate-200 flex justify-between items-start text-xs";
-    item.innerHTML = `<div><b>${r.author}</b> (${'★'.repeat(r.rating)})<p class="text-slate-600">${r.comment}</p></div><button onclick="appState.reviews.splice(${idx}, 1); persistState(); renderAdminReviews(); renderPublicReviews();" class="text-rose-600 font-bold text-[10px]">삭제</button>`;
+    item.innerHTML = `<div><b>${escapeHtml(r.author)}</b> (${'★'.repeat(r.rating)})<p class="text-slate-600">${escapeHtml(r.comment)}</p></div><button onclick="appState.reviews.splice(${idx}, 1); persistState(); renderAdminReviews(); renderPublicReviews();" class="text-rose-600 font-bold text-[10px]">삭제</button>`;
     list.appendChild(item);
   });
 }
@@ -2297,7 +2455,7 @@ function exportDataBackupJSON() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `MindLog_Backup_${new Date().toISOString().split('T')[0]}.json`;
+  a.download = `MindLog_Backup_${localDateStr()}.json`;
   a.click();
   URL.revokeObjectURL(url);
   showToast("전체 데이터 백업 파일이 다운로드되었습니다.");
@@ -2310,21 +2468,129 @@ function restoreDataFromJSON(event) {
     try {
       const parsed = JSON.parse(e.target.result);
       if (parsed.data) {
-        Object.assign(appState, parsed.data);
-        persistState();
-        applyAppTheme(appState.persona.defaultTheme || appState.currentTheme, false);
-        renderCalendar();
-        renderTimeline();
-        renderCategorizedTodoList();
-        renderFilteredMemos();
-        closeAdminModal();
+        applyRestoredData(parsed.data);
         showToast("백업 데이터가 성공적으로 복원되었습니다!");
+      } else {
+        alert("올바른 백업 파일이 아닙니다.");
       }
     } catch (err) {
       alert("올바른 백업 파일이 아닙니다.");
     }
   };
   reader.readAsText(file);
+  event.target.value = '';
+}
+
+// 백업 내용을 현재 앱에 덮어쓰고 화면을 다시 그림
+function applyRestoredData(data) {
+  Object.assign(appState, data);
+  appState.calendarYear = new Date().getFullYear();
+  appState.calendarMonth = new Date().getMonth();
+  persistState();
+  applyAppTheme(appState.persona.defaultTheme || appState.currentTheme, false);
+  renderCalendar();
+  renderTimeline();
+  renderCategorizedTodoList();
+  renderFilteredMemos();
+  updateStreakBadge();
+  closeAdminModal();
+}
+
+// ========================================================
+// 클라우드 백업 (내 구글 드라이브 '마인드로그_백업' 폴더, 최근 5개 보관)
+// - iPad 사파리는 오래 안 쓰면 기기 저장 기록을 지울 수 있어서 클라우드 백업이 안전장치
+// ========================================================
+const CLOUD_BACKUP_MAX = 30 * 1024 * 1024;     // 30MB까지 클라우드 백업
+const AUTO_BACKUP_MAX = 8 * 1024 * 1024;       // 자동 백업은 8MB 이하일 때만 (데이터 요금·속도 배려)
+let cloudBusy = false;
+
+async function callServer(action, payload = {}) {
+  const res = await fetch(GAS_API_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ action, ...payload })
+  });
+  let data;
+  try { data = await res.json(); } catch (e) { throw new Error('서버 응답을 읽을 수 없습니다.'); }
+  if (!data || data.ok === false) {
+    const err = new Error((data && (data.error || data.message)) || '서버 오류');
+    err.code = data && data.code;
+    throw err;
+  }
+  return data.data || data;
+}
+
+function buildBackupJson() {
+  const snapshot = { ...appState, draftEntry: { ...appState.draftEntry } };
+  return JSON.stringify({ version: APP_VERSION, exportDate: new Date().toISOString(), data: snapshot });
+}
+
+async function cloudBackupSave(silent = false) {
+  if (cloudBusy) return;
+  const json = buildBackupJson();
+  if (json.length > CLOUD_BACKUP_MAX) {
+    if (!silent) alert("기록이 30MB를 넘어 클라우드 백업을 할 수 없습니다. [JSON 백업 다운로드]를 써 주세요.");
+    return;
+  }
+  cloudBusy = true;
+  setCloudButtons(true, silent ? '' : '☁️ 백업 중...');
+  try {
+    const r = await callServer('SAVE_BACKUP', { data: json });
+    appState.lastCloudBackupAt = r.savedAt || new Date().toISOString();
+    persistState();
+    if (!silent) showToast("☁️ 구글 드라이브에 백업했습니다.");
+  } catch (e) {
+    if (!silent && e.code !== 'AUTH') alert("클라우드 백업 실패: " + e.message);
+  } finally {
+    cloudBusy = false;
+    setCloudButtons(false);
+    refreshCloudBackupInfo();
+  }
+}
+
+async function cloudBackupLoad() {
+  if (cloudBusy) return;
+  if (!confirm("가장 최근 클라우드 백업으로 지금 기기의 기록을 덮어씁니다. 계속할까요?")) return;
+  cloudBusy = true;
+  setCloudButtons(true, '☁️ 불러오는 중...');
+  try {
+    const r = await callServer('LOAD_BACKUP');
+    const parsed = JSON.parse(r.data);
+    if (!parsed || !parsed.data) throw new Error('백업 파일 형식이 올바르지 않습니다.');
+    applyRestoredData(parsed.data);
+    showToast("☁️ 클라우드 백업으로 복원했습니다.");
+  } catch (e) {
+    if (e.code !== 'AUTH') alert("클라우드 복원 실패: " + e.message);
+  } finally {
+    cloudBusy = false;
+    setCloudButtons(false);
+  }
+}
+
+function autoCloudBackupIfNeeded() {
+  if (!appState.entries || appState.entries.length === 0) return;
+  const last = appState.lastCloudBackupAt ? new Date(appState.lastCloudBackupAt).getTime() : 0;
+  if (Date.now() - last < 24 * 3600 * 1000) return;
+  if (buildBackupJson().length > AUTO_BACKUP_MAX) return;
+  cloudBackupSave(true);
+}
+
+function setCloudButtons(busy, label) {
+  ['btnCloudBackupSave', 'btnCloudBackupLoad'].forEach(id => {
+    const b = document.getElementById(id);
+    if (!b) return;
+    b.disabled = busy;
+    if (!b.dataset.label) b.dataset.label = b.textContent;
+    b.textContent = busy && label && id === 'btnCloudBackupSave' ? label : b.dataset.label;
+  });
+}
+
+function refreshCloudBackupInfo() {
+  const el = document.getElementById('cloudBackupInfo');
+  if (!el) return;
+  el.textContent = appState.lastCloudBackupAt
+    ? `마지막 클라우드 백업: ${new Date(appState.lastCloudBackupAt).toLocaleString('ko-KR')}`
+    : '아직 클라우드 백업이 없습니다. 하루 한 번 자동 백업(8MB 이하)도 됩니다.';
 }
 
 // Vlog 감상
